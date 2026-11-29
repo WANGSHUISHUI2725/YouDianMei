@@ -72,6 +72,16 @@ namespace PeripheralBatteryTray
                 LoadConfig();
                 Log("程序启动: " + Application.ExecutablePath);
 
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
+                {
+                    Log("UI 线程异常: " + (e.Exception != null ? e.Exception.ToString() : "unknown"));
+                };
+                AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+                {
+                    Log("未捕获异常 (terminating=" + e.IsTerminating + "): " + (e.ExceptionObject != null ? e.ExceptionObject.ToString() : "unknown"));
+                };
+
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
 
@@ -535,7 +545,11 @@ namespace PeripheralBatteryTray
 
         private static void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
         {
-            if (e.Mode == PowerModes.Resume)
+            if (e.Mode == PowerModes.Suspend)
+            {
+                Log("系统进入待机/休眠");
+            }
+            else if (e.Mode == PowerModes.Resume)
             {
                 Log("系统唤醒，触发设备刷新");
                 RefreshAll();

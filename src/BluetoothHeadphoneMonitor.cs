@@ -27,6 +27,7 @@ namespace PeripheralBatteryTray
         private Thread _thread;
         private volatile bool _running;
         private volatile bool _refreshRequested;
+        private volatile bool _disposed;
 
         private readonly Dictionary<string, DeviceStatus> _byKey = new Dictionary<string, DeviceStatus>(StringComparer.OrdinalIgnoreCase);
         private List<DeviceStatus> _orderedSnapshots = new List<DeviceStatus>();
@@ -50,18 +51,32 @@ namespace PeripheralBatteryTray
         public void Stop(int joinTimeoutMs)
         {
             _running = false;
-            _wakeEvent.Set();
+            try
+            {
+                if (!_disposed) _wakeEvent.Set();
+            }
+            catch { }
             if (_thread != null && _thread.IsAlive)
             {
                 _thread.Join(joinTimeoutMs);
             }
-            _wakeEvent.Close();
+            _disposed = true;
+            try
+            {
+                _wakeEvent.Close();
+            }
+            catch { }
         }
 
         public void TriggerRefresh()
         {
+            if (_disposed) return;
             _refreshRequested = true;
-            _wakeEvent.Set();
+            try
+            {
+                _wakeEvent.Set();
+            }
+            catch { }
         }
 
         public List<DeviceStatus> GetSnapshots()

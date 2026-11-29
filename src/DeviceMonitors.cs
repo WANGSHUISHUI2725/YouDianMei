@@ -179,54 +179,65 @@ namespace PeripheralBatteryTray
         {
             while (Running)
             {
-                HidDeviceInfo target = null;
-                for (int i = 0; i < Candidates.Length; i++)
+                try
                 {
-                    List<HidDeviceInfo> found = NativeHid.EnumerateInterfaces(Candidates[i][0], Candidates[i][1], 0x000A);
-                    if (found.Count > 0)
+                    HidDeviceInfo target = null;
+                    for (int i = 0; i < Candidates.Length; i++)
                     {
-                        target = found[0];
-                        break;
-                    }
-                }
-
-                if (target == null)
-                {
-                    bool changed = false;
-                    lock (SyncRoot)
-                    {
-                        if (State.DonglePresent || State.Online || State.StatusDetail != "未检测到接收器")
+                        List<HidDeviceInfo> found = NativeHid.EnumerateInterfaces(Candidates[i][0], Candidates[i][1], 0x000A);
+                        if (found.Count > 0)
                         {
-                            State.DonglePresent = false;
-                            State.Online = false;
-                            State.StatusDetail = "未检测到接收器";
-                            State.DevicePath = string.Empty;
-                            changed = true;
+                            target = found[0];
+                            break;
                         }
                     }
-                    if (changed) NotifyChanged();
-                    SleepInterruptible(3000);
-                    continue;
-                }
 
-                lock (SyncRoot)
-                {
-                    State.DonglePresent = true;
-                    State.DevicePath = target.Path;
-                    if (!State.Online)
+                    if (target == null)
                     {
-                        State.StatusDetail = "等待鼠标上报";
+                        bool changed = false;
+                        lock (SyncRoot)
+                        {
+                            if (State.DonglePresent || State.Online || State.StatusDetail != "未检测到接收器")
+                            {
+                                State.DonglePresent = false;
+                                State.Online = false;
+                                State.StatusDetail = "未检测到接收器";
+                                State.DevicePath = string.Empty;
+                                changed = true;
+                            }
+                        }
+                        if (changed) NotifyChanged();
+                        SleepInterruptible(3000);
+                        continue;
+                    }
+
+                    lock (SyncRoot)
+                    {
+                        State.DonglePresent = true;
+                        State.DevicePath = target.Path;
+                        if (!State.Online)
+                        {
+                            State.StatusDetail = "等待鼠标上报";
+                        }
+                    }
+                    Log(string.Format("发现接口 {0:X4}:{1:X4} UP=0x{2:X4} InLen={3} Path={4}",
+                        target.Vid, target.Pid, target.UsagePage, target.InputLength, target.Path));
+                    NotifyChanged();
+
+                    ReadDeviceLoop(target);
+
+                    if (Running)
+                    {
+                        SleepInterruptible(2000);
                     }
                 }
-                Log(string.Format("发现接口 {0:X4}:{1:X4} UP=0x{2:X4} InLen={3} Path={4}",
-                    target.Vid, target.Pid, target.UsagePage, target.InputLength, target.Path));
-                NotifyChanged();
-
-                ReadDeviceLoop(target);
-
-                if (Running)
+                catch (Exception ex)
                 {
-                    SleepInterruptible(2000);
+                    Log("鼠标监控循环异常: " + ex.Message);
+                    if (Running)
+                    {
+                        SleepInterruptible(3000);
+                    }
                 }
             }
         }
@@ -270,77 +281,75 @@ namespace PeripheralBatteryTray
             IntPtr ev = NativeHid.CreateEventW(IntPtr.Zero, true, false, null);
             IntPtr ovPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeHid.OVERLAPPED)));
             int bufSize = Math.Max(dev.InputLength, 16);
+            int readLen = dev.InputLength > 0 ? dev.InputLength : 5;
+            IntPtr bufPtr = Marshal.AllocHGlobal(bufSize);
             byte[] buf = new byte[bufSize];
             DateTime lastPacketAt = DateTime.MinValue;
+            bool readArmed = false;
 
             try
             {
                 while (Running)
                 {
-                    NativeHid.OVERLAPPED ov = new NativeHid.OVERLAPPED();
-                    ov.hEvent = ev;
-                    Marshal.StructureToPtr(ov, ovPtr, false);
-                    NativeHid.ResetEvent(ev);
-
-                    int read = 0;
-                    bool ok = NativeHid.ReadFile(h, buf, dev.InputLength > 0 ? dev.InputLength : 5, out read, ovPtr);
-                    int err = Marshal.GetLastWin32Error();
-                    if (!ok && err != NativeHid.ERROR_IO_PENDING)
+                    if (!readArmed)
                     {
-                        Log("ReadFile 失败 err=" + err);
+                        NativeHid.OVERLAPPED ov = new NativeHid.OVERLAPPED();
+                        ov.hEvent = ev;
+                        Marshal.StructureToPtr(ov, ovPtr, false);
+                        NativeHid.ResetEvent(ev);
+
+                        int dummyRead = 0;
+                        bool ok = NativeHid.ReadFile(h, bufPtr, readLen, out dummyRead, ovPtr);
+                        int err = Marshal.GetLastWin32Error();
+                        if (ok)
+                        {
+                            if (dummyRead > 0)
+                            {
+                                int copyLen = Math.Min(dummyRead, bufSize);
+                                Marshal.Copy(bufPtr, buf, 0, copyLen);
+                                ProcessMousePacket(buf, copyLen, ref lastPacketAt);
+                            }
+                            continue;
+                        }
+                        if (err != NativeHid.ERROR_IO_PENDING)
+                        {
+                            Log("ReadFile 失败 err=" + err);
+                            break;
+                        }
+                        readArmed = true;
+                    }
+
+                    uint rc = NativeHid.WaitForSingleObject(ev, 500);
+                    if (rc == NativeHid.WAIT_TIMEOUT)
+                    {
+                        CheckOfflineTimeout(lastPacketAt);
+                        if (RefreshRequested)
+                        {
+                            RefreshRequested = false;
+                            NotifyChanged();
+                        }
+                        continue;
+                    }
+                    if (rc != NativeHid.WAIT_OBJECT_0)
+                    {
+                        Log("鼠标 WaitForSingleObject 异常 rc=" + rc);
                         break;
                     }
 
-                    if (!ok)
+                    int read = 0;
+                    readArmed = false;
+                    if (!NativeHid.GetOverlappedResult(h, ovPtr, out read, false))
                     {
-                        uint rc = NativeHid.WaitForSingleObject(ev, 2500);
-                        if (rc != NativeHid.WAIT_OBJECT_0)
-                        {
-                            NativeHid.CancelIoEx(h, ovPtr);
-                            CheckOfflineTimeout(lastPacketAt);
-                            continue;
-                        }
-                        if (!NativeHid.GetOverlappedResult(h, ovPtr, out read, false))
-                        {
-                            int oerr = Marshal.GetLastWin32Error();
-                            Log("GetOverlappedResult 失败 err=" + oerr);
-                            break;
-                        }
+                        int oerr = Marshal.GetLastWin32Error();
+                        Log("GetOverlappedResult 失败 err=" + oerr);
+                        break;
                     }
 
-                    if (read >= 5 && buf[0] == 0x03 && IsValidTypeCode(buf[1]) && (buf[2] == 0x40 || buf[2] == 0x41))
+                    if (read > 0)
                     {
-                        int charge = buf[3];
-                        int level = buf[4];
-                        if (level >= 0 && level <= 100)
-                        {
-                            bool isCharging = (charge == 2 || charge == 3);
-                            string hex = ToHex(buf, read);
-                            DateTime now = DateTime.Now;
-                            lastPacketAt = now;
-
-                            bool significantChange = false;
-                            lock (SyncRoot)
-                            {
-                                if (!State.Online || State.Battery != level || State.Charging != isCharging)
-                                {
-                                    significantChange = true;
-                                }
-                                State.DonglePresent = true;
-                                State.Online = true;
-                                State.Battery = level;
-                                State.Charging = isCharging;
-                                State.LastUpdated = now;
-                                State.LastRawHex = hex;
-                                State.StatusDetail = isCharging ? "充电中 (2.4G)" : "在线 (2.4G)";
-                            }
-
-                            if (significantChange)
-                            {
-                                Log(string.Format("上报电量 {0}% charging={1} raw=[{2}]", level, isCharging, hex));
-                            }
-                            NotifyChanged();
-                        }
+                        int copyLen = Math.Min(read, bufSize);
+                        Marshal.Copy(bufPtr, buf, 0, copyLen);
+                        ProcessMousePacket(buf, copyLen, ref lastPacketAt);
                     }
 
                     if (RefreshRequested)
@@ -352,9 +361,54 @@ namespace PeripheralBatteryTray
             }
             finally
             {
+                if (readArmed)
+                {
+                    NativeHid.CancelIoEx(h, ovPtr);
+                    int cancelledBytes = 0;
+                    NativeHid.GetOverlappedResult(h, ovPtr, out cancelledBytes, true);
+                }
+                Marshal.FreeHGlobal(bufPtr);
                 Marshal.FreeHGlobal(ovPtr);
                 NativeHid.CloseHandle(ev);
                 NativeHid.CloseHandle(h);
+            }
+        }
+
+        private void ProcessMousePacket(byte[] buf, int read, ref DateTime lastPacketAt)
+        {
+            if (read >= 5 && buf[0] == 0x03 && IsValidTypeCode(buf[1]) && (buf[2] == 0x40 || buf[2] == 0x41))
+            {
+                int charge = buf[3];
+                int level = buf[4];
+                if (level >= 0 && level <= 100)
+                {
+                    bool isCharging = (charge == 2 || charge == 3);
+                    string hex = ToHex(buf, read);
+                    DateTime now = DateTime.Now;
+                    lastPacketAt = now;
+
+                    bool significantChange = false;
+                    lock (SyncRoot)
+                    {
+                        if (!State.Online || State.Battery != level || State.Charging != isCharging)
+                        {
+                            significantChange = true;
+                        }
+                        State.DonglePresent = true;
+                        State.Online = true;
+                        State.Battery = level;
+                        State.Charging = isCharging;
+                        State.LastUpdated = now;
+                        State.LastRawHex = hex;
+                        State.StatusDetail = isCharging ? "充电中 (2.4G)" : "在线 (2.4G)";
+                    }
+
+                    if (significantChange)
+                    {
+                        Log(string.Format("上报电量 {0}% charging={1} raw=[{2}]", level, isCharging, hex));
+                    }
+                    NotifyChanged();
+                }
             }
         }
 
@@ -450,45 +504,56 @@ namespace PeripheralBatteryTray
         {
             while (Running)
             {
-                List<HidDeviceInfo> found = NativeHid.EnumerateInterfaces(TargetVid, TargetPid, TargetUsagePage);
-                if (found.Count == 0)
+                try
                 {
-                    bool changed = false;
+                    List<HidDeviceInfo> found = NativeHid.EnumerateInterfaces(TargetVid, TargetPid, TargetUsagePage);
+                    if (found.Count == 0)
+                    {
+                        bool changed = false;
+                        lock (SyncRoot)
+                        {
+                            if (State.DonglePresent || State.Online || State.StatusDetail != "未检测到接收器")
+                            {
+                                State.DonglePresent = false;
+                                State.Online = false;
+                                State.StatusDetail = "未检测到接收器";
+                                State.DevicePath = string.Empty;
+                                changed = true;
+                            }
+                        }
+                        if (changed) NotifyChanged();
+                        SleepInterruptible(3000);
+                        continue;
+                    }
+
+                    HidDeviceInfo target = found[0];
                     lock (SyncRoot)
                     {
-                        if (State.DonglePresent || State.Online || State.StatusDetail != "未检测到接收器")
+                        State.DonglePresent = true;
+                        State.DevicePath = target.Path;
+                        if (!State.Online)
                         {
-                            State.DonglePresent = false;
-                            State.Online = false;
-                            State.StatusDetail = "未检测到接收器";
-                            State.DevicePath = string.Empty;
-                            changed = true;
+                            State.StatusDetail = "检测连接中";
                         }
                     }
-                    if (changed) NotifyChanged();
-                    SleepInterruptible(3000);
-                    continue;
-                }
+                    Log(string.Format("发现接口 {0:X4}:{1:X4} UP=0x{2:X4} In={3} Out={4} Path={5}",
+                        target.Vid, target.Pid, target.UsagePage, target.InputLength, target.OutputLength, target.Path));
+                    NotifyChanged();
 
-                HidDeviceInfo target = found[0];
-                lock (SyncRoot)
-                {
-                    State.DonglePresent = true;
-                    State.DevicePath = target.Path;
-                    if (!State.Online)
+                    ReadAndPollLoop(target);
+
+                    if (Running)
                     {
-                        State.StatusDetail = "检测连接中";
+                        SleepInterruptible(2000);
                     }
                 }
-                Log(string.Format("发现接口 {0:X4}:{1:X4} UP=0x{2:X4} In={3} Out={4} Path={5}",
-                    target.Vid, target.Pid, target.UsagePage, target.InputLength, target.OutputLength, target.Path));
-                NotifyChanged();
-
-                ReadAndPollLoop(target);
-
-                if (Running)
+                catch (Exception ex)
                 {
-                    SleepInterruptible(2000);
+                    Log("键盘监控循环异常: " + ex.Message);
+                    if (Running)
+                    {
+                        SleepInterruptible(3000);
+                    }
                 }
             }
         }
@@ -521,7 +586,10 @@ namespace PeripheralBatteryTray
             IntPtr evWrite = NativeHid.CreateEventW(IntPtr.Zero, true, false, null);
             IntPtr ovReadPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeHid.OVERLAPPED)));
             IntPtr ovWritePtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeHid.OVERLAPPED)));
-            byte[] rbuf = new byte[Math.Max(dev.InputLength, 20)];
+            int rbufSize = Math.Max(dev.InputLength, 20);
+            IntPtr rbufPtr = Marshal.AllocHGlobal(rbufSize);
+            IntPtr wbufPtr = Marshal.AllocHGlobal(20);
+            byte[] rbuf = new byte[rbufSize];
 
             DateTime lastOnlineCheck = DateTime.MinValue;
             DateTime lastBatteryQuery = DateTime.MinValue;
@@ -548,10 +616,14 @@ namespace PeripheralBatteryTray
                         NativeHid.ResetEvent(evRead);
 
                         int dummyRead = 0;
-                        bool okR = NativeHid.ReadFile(h, rbuf, 20, out dummyRead, ovReadPtr);
+                        bool okR = NativeHid.ReadFile(h, rbufPtr, 20, out dummyRead, ovReadPtr);
                         int errR = Marshal.GetLastWin32Error();
                         if (okR)
                         {
+                            if (dummyRead > 0)
+                            {
+                                Marshal.Copy(rbufPtr, rbuf, 0, Math.Min(dummyRead, rbufSize));
+                            }
                             HandleIncomingPacket(rbuf, dummyRead, ref needBatteryQuery, ref pendingWakeBatteryAt);
                             continue;
                         }
@@ -573,7 +645,7 @@ namespace PeripheralBatteryTray
                     if ((now - lastOnlineCheck).TotalSeconds >= 5.0)
                     {
                         lastOnlineCheck = now;
-                        if (!WritePacket(h, evWrite, ovWritePtr, BuildPacket(0x07)))
+                        if (!WritePacket(h, evWrite, ovWritePtr, wbufPtr, BuildPacket(0x07)))
                         {
                             break;
                         }
@@ -612,7 +684,7 @@ namespace PeripheralBatteryTray
                                 {
                                     Log("Sending 0x4A battery query");
                                 }
-                                if (!WritePacket(h, evWrite, ovWritePtr, BuildPacket(0x4A)))
+                                if (!WritePacket(h, evWrite, ovWritePtr, wbufPtr, BuildPacket(0x4A)))
                                 {
                                     break;
                                 }
@@ -624,14 +696,17 @@ namespace PeripheralBatteryTray
                     if (rc == NativeHid.WAIT_OBJECT_0)
                     {
                         int got = 0;
+                        readArmed = false;
                         if (!NativeHid.GetOverlappedResult(h, ovReadPtr, out got, false))
                         {
                             int oerr = Marshal.GetLastWin32Error();
                             Log("键盘 GetOverlappedResult 失败 err=" + oerr);
-                            readArmed = false;
                             break;
                         }
-                        readArmed = false;
+                        if (got > 0)
+                        {
+                            Marshal.Copy(rbufPtr, rbuf, 0, Math.Min(got, rbufSize));
+                        }
                         HandleIncomingPacket(rbuf, got, ref needBatteryQuery, ref pendingWakeBatteryAt);
                     }
                     else if (rc != NativeHid.WAIT_TIMEOUT)
@@ -646,7 +721,11 @@ namespace PeripheralBatteryTray
                 if (readArmed)
                 {
                     NativeHid.CancelIoEx(h, ovReadPtr);
+                    int cancelledBytes = 0;
+                    NativeHid.GetOverlappedResult(h, ovReadPtr, out cancelledBytes, true);
                 }
+                Marshal.FreeHGlobal(rbufPtr);
+                Marshal.FreeHGlobal(wbufPtr);
                 Marshal.FreeHGlobal(ovReadPtr);
                 Marshal.FreeHGlobal(ovWritePtr);
                 NativeHid.CloseHandle(evRead);
@@ -655,15 +734,16 @@ namespace PeripheralBatteryTray
             }
         }
 
-        private bool WritePacket(IntPtr h, IntPtr evWrite, IntPtr ovWritePtr, byte[] pkt)
+        private bool WritePacket(IntPtr h, IntPtr evWrite, IntPtr ovWritePtr, IntPtr wbufPtr, byte[] pkt)
         {
             NativeHid.OVERLAPPED ovW = new NativeHid.OVERLAPPED();
             ovW.hEvent = evWrite;
             Marshal.StructureToPtr(ovW, ovWritePtr, false);
             NativeHid.ResetEvent(evWrite);
+            Marshal.Copy(pkt, 0, wbufPtr, pkt.Length);
 
             int written = 0;
-            bool ok = NativeHid.WriteFile(h, pkt, pkt.Length, out written, ovWritePtr);
+            bool ok = NativeHid.WriteFile(h, wbufPtr, pkt.Length, out written, ovWritePtr);
             int err = Marshal.GetLastWin32Error();
             if (!ok)
             {
@@ -676,6 +756,8 @@ namespace PeripheralBatteryTray
                 if (rc != NativeHid.WAIT_OBJECT_0)
                 {
                     NativeHid.CancelIoEx(h, ovWritePtr);
+                    int cancelledWritten = 0;
+                    NativeHid.GetOverlappedResult(h, ovWritePtr, out cancelledWritten, true);
                     Log(string.Format("WriteFile cmd=0x{0:X2} 超时", pkt[1]));
                     return true;
                 }

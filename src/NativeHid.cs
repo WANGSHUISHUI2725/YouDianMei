@@ -263,9 +263,25 @@ namespace PeripheralBatteryTray
             IntPtr lpOverlapped);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ReadFile(
+            IntPtr hFile,
+            IntPtr lpBuffer,
+            int nNumberOfBytesToRead,
+            out int lpNumberOfBytesRead,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool WriteFile(
             IntPtr hFile,
             byte[] lpBuffer,
+            int nNumberOfBytesToWrite,
+            out int lpNumberOfBytesWritten,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool WriteFile(
+            IntPtr hFile,
+            IntPtr lpBuffer,
             int nNumberOfBytesToWrite,
             out int lpNumberOfBytesWritten,
             IntPtr lpOverlapped);
