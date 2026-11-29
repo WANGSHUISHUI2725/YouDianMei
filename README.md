@@ -1,7 +1,6 @@
 # 有电没 (YouDianMei)
 
-零依赖原生 Windows 无线外设电量托盘监控程序（基于 .NET Framework 4.x 编译为单文件可执行程序 `PeripheralBatteryTray.exe`），支持 **2.4G 键鼠** 与 **Windows 蓝牙耳机**，在任务栏托盘以**三层同心圆图标**实时显示三类外设电量，并配备仿「岛仔」极简黑岛弹窗界面。
-
+零依赖原生 Windows 无线外设电量托盘监控程序（基于 .NET Framework 4.x 编译为单文件可执行程序 `PeripheralBatteryTray.exe`），支持 **2.4G 键鼠** 与 **Windows 蓝牙耳机**，在任务栏托盘以**三层同心圆图标**实时显示三类外设电量
 <p align="center">
   <img src="docs/preview-all.png" alt="有电没总览界面" width="380" />
   <img src="docs/preview-headphones.png" alt="耳机分类视图" width="380" />
