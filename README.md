@@ -12,8 +12,9 @@
 
 - **键盘（2.4G）— 前行者 EWEADN GS98**（`VID_3554&PID_FA09`，`UsagePage = 0xFF02`，`Usage = 0x0002`）
   - 通过 20 字节 `0x13` HID 报告定时查询接收器在线状态（`0x07`）与键盘电量（`0x4A`），并监听 `0x0A` 唤醒/休眠通知；仅在键盘无按键按下且空闲超过 400ms 时发送 `0x4A` 查询。
-- **鼠标（2.4G 8K）— 英菲克 INPHIC IN10**（`VID_1D57&PID_FA65`，`UsagePage = 0x000A`）
-  - 被动只读共享监听鼠标主动上报的 5 字节 HID Input Report（`03 <type> 40/41 <charge> <level>`），与原厂驱动 `INPHIC HUB` 完全兼容不冲突。
+- **鼠标（2.4G）— 英菲克 INPHIC INX SE / IN10**
+  - **INX SE**（`VID_32C2&PID_0027`，`UsagePage = 0xFF0F`，OM6239 方案）：通过 16 字节 `0x0E 0x20` HID Output Report 定时同步接收器状态并监听 32 字节 Input Report（`resp[8]` 低 7 位为电量、bit7 为充电状态，`resp[9]` bit7 为在线状态），与原厂驱动 `INPHIC 英云` 共享句柄不冲突。
+  - **IN10**（`VID_1D57&PID_FA65`，`UsagePage = 0x000A`）：被动只读共享监听鼠标主动上报的 5 字节 HID Input Report（`03 <type> 40/41 <charge> <level>`），与原厂驱动 `INPHIC HUB` 完全兼容不冲突。
 - **蓝牙耳机（Windows PnP 电量）**
   - 已专门适配 **水月雨 太空漫游 2 Ultra**（`Space Travel 2 Ultra`，入耳式图标）与 **漫步者 W820NB 双金标版**（`EDIFIER W820NB 双金标版`，头戴式图标）。
   - 同时兼容支持 Windows 标准蓝牙电池属性（`DEVPKEY_Bluetooth_Battery`）的常见 HFP / 音频蓝牙耳机。

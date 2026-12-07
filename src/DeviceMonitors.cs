@@ -156,6 +156,10 @@ namespace PeripheralBatteryTray
 
     public sealed class InphicIn10Monitor : BaseHidMonitor
     {
+        private const ushort InxSeVid = 0x32C2;
+        private const ushort InxSePid = 0x0027;
+        private const ushort InxSeUsagePage = 0xFF0F;
+
         private static readonly ushort[][] Candidates = new ushort[][]
         {
             new ushort[] { 0x1D57, 0xFA65 },
@@ -168,11 +172,11 @@ namespace PeripheralBatteryTray
         }
 
         public InphicIn10Monitor(Action<string> logger, Action onChanged)
-            : base("mouse", "英菲克 IN10 鼠标", "IN10", logger, onChanged)
+            : base("mouse", "英菲克 INX SE 鼠标", "INX SE", logger, onChanged)
         {
             State.Category = DeviceCategory.Mouse;
             State.IconKind = DeviceIconKind.Mouse;
-            State.ConnectionLabel = "2.4G 8K";
+            State.ConnectionLabel = "2.4G";
         }
 
         protected override void RunLoop()
@@ -182,13 +186,24 @@ namespace PeripheralBatteryTray
                 try
                 {
                     HidDeviceInfo target = null;
-                    for (int i = 0; i < Candidates.Length; i++)
+                    bool isInxSe = false;
+
+                    List<HidDeviceInfo> inxFound = NativeHid.EnumerateInterfaces(InxSeVid, InxSePid, InxSeUsagePage);
+                    if (inxFound.Count > 0)
                     {
-                        List<HidDeviceInfo> found = NativeHid.EnumerateInterfaces(Candidates[i][0], Candidates[i][1], 0x000A);
-                        if (found.Count > 0)
+                        target = inxFound[0];
+                        isInxSe = true;
+                    }
+                    else
+                    {
+                        for (int i = 0; i < Candidates.Length; i++)
                         {
-                            target = found[0];
-                            break;
+                            List<HidDeviceInfo> found = NativeHid.EnumerateInterfaces(Candidates[i][0], Candidates[i][1], 0x000A);
+                            if (found.Count > 0)
+                            {
+                                target = found[0];
+                                break;
+                            }
                         }
                     }
 
@@ -213,18 +228,28 @@ namespace PeripheralBatteryTray
 
                     lock (SyncRoot)
                     {
+                        State.DisplayName = isInxSe ? "英菲克 INX SE 鼠标" : "英菲克 IN10 鼠标";
+                        State.ShortTag = isInxSe ? "INX SE" : "IN10";
+                        State.ConnectionLabel = isInxSe ? "2.4G" : "2.4G 8K";
                         State.DonglePresent = true;
                         State.DevicePath = target.Path;
                         if (!State.Online)
                         {
-                            State.StatusDetail = "等待鼠标上报";
+                            State.StatusDetail = isInxSe ? "检测连接中" : "等待鼠标上报";
                         }
                     }
-                    Log(string.Format("发现接口 {0:X4}:{1:X4} UP=0x{2:X4} InLen={3} Path={4}",
-                        target.Vid, target.Pid, target.UsagePage, target.InputLength, target.Path));
+                    Log(string.Format("发现接口 {0:X4}:{1:X4} UP=0x{2:X4} InLen={3} OutLen={4} Path={5}",
+                        target.Vid, target.Pid, target.UsagePage, target.InputLength, target.OutputLength, target.Path));
                     NotifyChanged();
 
-                    ReadDeviceLoop(target);
+                    if (isInxSe)
+                    {
+                        ReadInxSeLoop(target);
+                    }
+                    else
+                    {
+                        ReadDeviceLoop(target);
+                    }
 
                     if (Running)
                     {
@@ -239,6 +264,219 @@ namespace PeripheralBatteryTray
                         SleepInterruptible(3000);
                     }
                 }
+            }
+        }
+
+        private void ReadInxSeLoop(HidDeviceInfo dev)
+        {
+            IntPtr h = NativeHid.CreateFileW(
+                dev.Path,
+                NativeHid.GENERIC_READ | NativeHid.GENERIC_WRITE,
+                NativeHid.FILE_SHARE_READ | NativeHid.FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                NativeHid.OPEN_EXISTING,
+                NativeHid.FILE_FLAG_OVERLAPPED,
+                IntPtr.Zero);
+
+            if (h == NativeHid.INVALID_HANDLE_VALUE || h == IntPtr.Zero)
+            {
+                int err = Marshal.GetLastWin32Error();
+                Log("打开 INX SE HID 失败 err=" + err);
+                lock (SyncRoot)
+                {
+                    State.Online = false;
+                    State.StatusDetail = "打开接口失败 (" + err + ")";
+                }
+                NotifyChanged();
+                return;
+            }
+
+            IntPtr evRead = NativeHid.CreateEventW(IntPtr.Zero, true, false, null);
+            IntPtr evWrite = NativeHid.CreateEventW(IntPtr.Zero, true, false, null);
+            IntPtr ovReadPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeHid.OVERLAPPED)));
+            IntPtr ovWritePtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeHid.OVERLAPPED)));
+            int inLen = dev.InputLength > 0 ? dev.InputLength : 32;
+            int outLen = dev.OutputLength > 0 ? dev.OutputLength : 16;
+            IntPtr rbufPtr = Marshal.AllocHGlobal(inLen);
+            IntPtr wbufPtr = Marshal.AllocHGlobal(outLen);
+            byte[] rbuf = new byte[inLen];
+            byte[] queryCmd = new byte[outLen];
+            queryCmd[0] = 0x0E;
+            queryCmd[1] = 0x20;
+
+            DateTime lastQueryAt = DateTime.MinValue;
+            bool readArmed = false;
+
+            try
+            {
+                while (Running)
+                {
+                    if (!readArmed)
+                    {
+                        NativeHid.OVERLAPPED ovR = new NativeHid.OVERLAPPED();
+                        ovR.hEvent = evRead;
+                        Marshal.StructureToPtr(ovR, ovReadPtr, false);
+                        NativeHid.ResetEvent(evRead);
+
+                        int dummyRead = 0;
+                        bool okR = NativeHid.ReadFile(h, rbufPtr, inLen, out dummyRead, ovReadPtr);
+                        int errR = Marshal.GetLastWin32Error();
+                        if (okR)
+                        {
+                            if (dummyRead > 0)
+                            {
+                                int copyLen = Math.Min(dummyRead, inLen);
+                                Marshal.Copy(rbufPtr, rbuf, 0, copyLen);
+                                ProcessInxSePacket(rbuf, copyLen);
+                            }
+                            continue;
+                        }
+                        if (errR != NativeHid.ERROR_IO_PENDING)
+                        {
+                            Log("INX SE ReadFile 失败 err=" + errR);
+                            break;
+                        }
+                        readArmed = true;
+                    }
+
+                    DateTime now = DateTime.Now;
+                    if (RefreshRequested)
+                    {
+                        RefreshRequested = false;
+                        lastQueryAt = DateTime.MinValue;
+                    }
+
+                    if (lastQueryAt == DateTime.MinValue || (now - lastQueryAt).TotalSeconds >= 15.0)
+                    {
+                        lastQueryAt = now;
+                        if (!WriteInxSePacket(h, evWrite, ovWritePtr, wbufPtr, queryCmd))
+                        {
+                            break;
+                        }
+                    }
+
+                    uint rc = NativeHid.WaitForSingleObject(evRead, 500);
+                    if (rc == NativeHid.WAIT_OBJECT_0)
+                    {
+                        int read = 0;
+                        readArmed = false;
+                        if (!NativeHid.GetOverlappedResult(h, ovReadPtr, out read, false))
+                        {
+                            int oerr = Marshal.GetLastWin32Error();
+                            Log("INX SE GetOverlappedResult 失败 err=" + oerr);
+                            break;
+                        }
+                        if (read > 0)
+                        {
+                            int copyLen = Math.Min(read, inLen);
+                            Marshal.Copy(rbufPtr, rbuf, 0, copyLen);
+                            ProcessInxSePacket(rbuf, copyLen);
+                        }
+                    }
+                    else if (rc != NativeHid.WAIT_TIMEOUT)
+                    {
+                        Log("INX SE WaitForSingleObject 异常 rc=" + rc);
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                if (readArmed)
+                {
+                    NativeHid.CancelIoEx(h, ovReadPtr);
+                    int cancelledBytes = 0;
+                    NativeHid.GetOverlappedResult(h, ovReadPtr, out cancelledBytes, true);
+                }
+                Marshal.FreeHGlobal(rbufPtr);
+                Marshal.FreeHGlobal(wbufPtr);
+                Marshal.FreeHGlobal(ovReadPtr);
+                Marshal.FreeHGlobal(ovWritePtr);
+                NativeHid.CloseHandle(evRead);
+                NativeHid.CloseHandle(evWrite);
+                NativeHid.CloseHandle(h);
+            }
+        }
+
+        private bool WriteInxSePacket(IntPtr h, IntPtr evWrite, IntPtr ovWritePtr, IntPtr wbufPtr, byte[] pkt)
+        {
+            NativeHid.OVERLAPPED ovW = new NativeHid.OVERLAPPED();
+            ovW.hEvent = evWrite;
+            Marshal.StructureToPtr(ovW, ovWritePtr, false);
+            NativeHid.ResetEvent(evWrite);
+            Marshal.Copy(pkt, 0, wbufPtr, pkt.Length);
+
+            int written = 0;
+            bool ok = NativeHid.WriteFile(h, wbufPtr, pkt.Length, out written, ovWritePtr);
+            int err = Marshal.GetLastWin32Error();
+            if (!ok)
+            {
+                if (err != NativeHid.ERROR_IO_PENDING)
+                {
+                    Log("INX SE WriteFile 失败 err=" + err);
+                    return false;
+                }
+                uint rc = NativeHid.WaitForSingleObject(evWrite, 1000);
+                if (rc != NativeHid.WAIT_OBJECT_0)
+                {
+                    NativeHid.CancelIoEx(h, ovWritePtr);
+                    int cancelledWritten = 0;
+                    NativeHid.GetOverlappedResult(h, ovWritePtr, out cancelledWritten, true);
+                    Log("INX SE WriteFile 超时");
+                    return true;
+                }
+                if (!NativeHid.GetOverlappedResult(h, ovWritePtr, out written, false))
+                {
+                    Log("INX SE WriteFile GetOverlappedResult 失败 err=" + Marshal.GetLastWin32Error());
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private void ProcessInxSePacket(byte[] buf, int read)
+        {
+            // OM6239 DongleDriver CMD_GetDeviceInfo (0x0E 0x20):
+            // resp[8] bit7=Charge, bits0-6=Battery(0-100); resp[9] bit7=Mouse Online
+            if (read >= 10 && buf[0] == 0x0E && buf[1] == 0x20)
+            {
+                bool online = (buf[9] & 0x80) != 0;
+                bool isCharging = (buf[8] & 0x80) != 0;
+                int level = buf[8] & 0x7F;
+                bool effectiveOnline = online || isCharging;
+                bool hasValidLevel = (level > 0 && level <= 100) || (effectiveOnline && level == 0);
+                string hex = ToHex(buf, Math.Min(read, 16));
+                DateTime now = DateTime.Now;
+
+                bool significantChange = false;
+                int loggedBatt;
+                lock (SyncRoot)
+                {
+                    int nextBattery = hasValidLevel ? level : State.Battery;
+                    string nextDetail = effectiveOnline
+                        ? (isCharging ? "充电中 (2.4G)" : "在线 (2.4G)")
+                        : "已休眠 / 断开";
+                    if (!State.DonglePresent || State.Online != effectiveOnline || State.Battery != nextBattery
+                        || State.Charging != isCharging || State.StatusDetail != nextDetail)
+                    {
+                        significantChange = true;
+                    }
+                    State.DonglePresent = true;
+                    State.Online = effectiveOnline;
+                    State.Battery = nextBattery;
+                    State.Charging = isCharging;
+                    State.LastUpdated = now;
+                    State.LastRawHex = hex;
+                    State.StatusDetail = nextDetail;
+                    loggedBatt = State.Battery;
+                }
+
+                if (significantChange)
+                {
+                    Log(string.Format("INX SE 上报: online={0} battery={1}% charging={2} raw=[{3}]",
+                        effectiveOnline, loggedBatt, isCharging, hex));
+                }
+                NotifyChanged();
             }
         }
 

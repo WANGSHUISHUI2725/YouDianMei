@@ -1556,7 +1556,7 @@ namespace PeripheralBatteryTray
         private void DrawFooter(Graphics g, double now)
         {
             DrawCapsuleButton(g, 16f, 266f, 112f, 32f, "立即刷新", "btn_refresh", HitKind.BtnRefresh, true, now);
-            DrawCapsuleButton(g, 136f, 266f, 112f, 32f, "INPHIC HUB", "btn_mouse", HitKind.BtnMouseHub, false, now);
+            DrawCapsuleButton(g, 136f, 266f, 112f, 32f, "INPHIC 驱动", "btn_mouse", HitKind.BtnMouseHub, false, now);
             DrawCapsuleButton(g, 256f, 266f, 112f, 32f, "GS98 驱动", "btn_kb", HitKind.BtnKbDriver, false, now);
         }
 

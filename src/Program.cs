@@ -14,6 +14,7 @@ namespace PeripheralBatteryTray
         private const string AppName = "PeripheralBatteryTray";
         private const string MutexName = "Local\\PeripheralBatteryTray_IN10_GS98";
         private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string MouseCloudExe = @"D:\INPHIC 英云\INPHIC 英云.exe";
         private const string MouseHubExe = @"D:\INPHIC HUB\INPHIC.exe";
         private const string KbDriverExe = @"D:\EWEADN GS98\OemDrv.exe";
 
@@ -338,7 +339,7 @@ namespace PeripheralBatteryTray
 
             menu.MenuItems.Add("-");
 
-            MenuItem miMouseHub = new MenuItem("打开 INPHIC HUB");
+            MenuItem miMouseHub = new MenuItem("打开 INPHIC 驱动");
             miMouseHub.Click += delegate { OpenMouseHub(); };
             menu.MenuItems.Add(miMouseHub);
 
@@ -558,7 +559,12 @@ namespace PeripheralBatteryTray
 
         private static void OpenMouseHub()
         {
-            LaunchExternal(MouseHubExe, "未找到 INPHIC HUB: " + MouseHubExe);
+            if (File.Exists(MouseCloudExe))
+            {
+                LaunchExternal(MouseCloudExe, "未找到 INPHIC 英云: " + MouseCloudExe);
+                return;
+            }
+            LaunchExternal(MouseHubExe, "未找到 INPHIC 驱动: " + MouseCloudExe + " / " + MouseHubExe);
         }
 
         private static void OpenKbDriver()
