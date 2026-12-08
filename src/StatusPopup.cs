@@ -46,6 +46,8 @@ namespace PeripheralBatteryTray
         private const float TotalLogicalH = ShadowPadT + IslandH + ShadowPadB;
 
         private const double EnterDuration = 0.65;
+        private const double PopupOpenDuration = 0.26;
+        private const double PopupCloseDuration = 0.15;
         private const double StaggerDelay = 0.06;
         private const double MorphDuration = 0.60;
         private const double FlowPeriod = 1.80;
@@ -66,7 +68,8 @@ namespace PeripheralBatteryTray
             DetailTrayToggle = 7,
             BtnRefresh = 8,
             BtnMouseHub = 9,
-            BtnKbDriver = 10
+            BtnKbDriver = 10,
+            SlotOption = 11
         }
 
         private sealed class HitRegion
@@ -89,7 +92,7 @@ namespace PeripheralBatteryTray
         private readonly Action _onRefresh;
         private readonly Action _onOpenMouseHub;
         private readonly Action _onOpenKbDriver;
-        private readonly Action<DeviceCategory, string> _onToggleTrayDevice;
+        private readonly Action<string, TraySlot> _onSetTraySlot;
 
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly Timer _animTimer;
@@ -98,17 +101,25 @@ namespace PeripheralBatteryTray
         private readonly List<HitRegion> _hitRegions = new List<HitRegion>();
 
         private List<DeviceStatus> _devices = new List<DeviceStatus>();
-        private string _trayKbKey = string.Empty;
-        private string _trayMouseKey = string.Empty;
-        private string _trayHeadphoneKey = string.Empty;
+        private string _trayOuterKey = string.Empty;
+        private string _trayInnerKey = string.Empty;
+        private string _trayCenterKey = string.Empty;
 
         private int _activeTab = 0; // 0=全部, 1=键盘, 2=鼠标, 3=耳机
         private string _detailKey = null;
+        private string _slotPickerKey = null;
+        private RectangleF _slotPickerAnchor = RectangleF.Empty;
 
         private string _hoverId = null;
         private string _pressId = null;
 
-        private double _openTime = -10.0;
+        private double _popupOpenTime = -10.0;
+        private double _contentEnterTime = -10.0;
+        private double _closeTime = -10.0;
+        private double _lastDeactivateHideAt = -10.0;
+        private bool _isClosing = false;
+        private int _targetLeft = 0;
+        private int _targetTop = 0;
         private double _lastTickTime = 0.0;
         private double _refreshSpinStart = -10.0;
         private float _dpiScale = 1.0f;
@@ -183,12 +194,12 @@ namespace PeripheralBatteryTray
             Action onRefresh,
             Action onOpenMouseHub,
             Action onOpenKbDriver,
-            Action<DeviceCategory, string> onToggleTrayDevice)
+            Action<string, TraySlot> onSetTraySlot)
         {
             _onRefresh = onRefresh;
             _onOpenMouseHub = onOpenMouseHub;
             _onOpenKbDriver = onOpenKbDriver;
-            _onToggleTrayDevice = onToggleTrayDevice;
+            _onSetTraySlot = onSetTraySlot;
 
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -206,12 +217,26 @@ namespace PeripheralBatteryTray
             _animTimer.Interval = 16;
             _animTimer.Tick += OnAnimTick;
 
-            Deactivate += delegate { Hide(); };
+            Deactivate += delegate
+            {
+                if (Visible && !_isClosing)
+                {
+                    _lastDeactivateHideAt = NowSec();
+                    HideAnimated();
+                }
+            };
             KeyDown += delegate(object sender, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Escape)
                 {
-                    if (!string.IsNullOrEmpty(_detailKey))
+                    if (!string.IsNullOrEmpty(_slotPickerKey))
+                    {
+                        _slotPickerKey = null;
+                        _hoverId = null;
+                        _pressId = null;
+                        RenderToLayeredWindow();
+                    }
+                    else if (!string.IsNullOrEmpty(_detailKey))
                     {
                         _detailKey = null;
                         _hoverId = null;
@@ -220,7 +245,7 @@ namespace PeripheralBatteryTray
                     }
                     else
                     {
-                        Hide();
+                        HideAnimated();
                     }
                 }
             };
@@ -284,14 +309,74 @@ namespace PeripheralBatteryTray
             if (bodyX < wa.Left + margin) bodyX = wa.Left + margin;
             if (bodyY < wa.Top + margin) bodyY = wa.Top + margin;
 
-            Location = new Point(bodyX - padL, bodyY - padT);
+            _targetLeft = bodyX - padL;
+            _targetTop = bodyY - padT;
+            Location = new Point(_targetLeft, _targetTop);
+        }
+
+        public bool IsClosing
+        {
+            get { return _isClosing; }
+        }
+
+        public bool WasJustDeactivated()
+        {
+            return (NowSec() - _lastDeactivateHideAt) < 0.28;
+        }
+
+        public void ShowAnimated()
+        {
+            double now = NowSec();
+            _isClosing = false;
+            _popupOpenTime = now;
+            _contentEnterTime = now;
+            _lastTickTime = now;
+            _detailKey = null;
+            _slotPickerKey = null;
+            _hoverId = null;
+            _pressId = null;
+            _hoverMap.Clear();
+
+            if (!Visible)
+            {
+                Show();
+            }
+            else
+            {
+                if (IsHandleCreated)
+                {
+                    RenderToLayeredWindow();
+                }
+                EnsureAnimTimer();
+            }
+            Activate();
+        }
+
+        public void HideAnimated()
+        {
+            if (!Visible || _isClosing)
+            {
+                return;
+            }
+            _isClosing = true;
+            _closeTime = NowSec();
+            _lastTickTime = _closeTime;
+            _slotPickerKey = null;
+            _hoverId = null;
+            _pressId = null;
+            Cursor = Cursors.Default;
+            if (IsHandleCreated)
+            {
+                RenderToLayeredWindow();
+            }
+            EnsureAnimTimer();
         }
 
         public void UpdateData(
             IList<DeviceStatus> devices,
-            string trayKbKey,
-            string trayMouseKey,
-            string trayHeadphoneKey)
+            string trayOuterKey,
+            string trayInnerKey,
+            string trayCenterKey)
         {
             double now = NowSec();
             List<DeviceStatus> nextList = new List<DeviceStatus>();
@@ -309,13 +394,17 @@ namespace PeripheralBatteryTray
             }
 
             _devices = nextList;
-            _trayKbKey = trayKbKey ?? string.Empty;
-            _trayMouseKey = trayMouseKey ?? string.Empty;
-            _trayHeadphoneKey = trayHeadphoneKey ?? string.Empty;
+            _trayOuterKey = trayOuterKey ?? string.Empty;
+            _trayInnerKey = trayInnerKey ?? string.Empty;
+            _trayCenterKey = trayCenterKey ?? string.Empty;
 
             if (!string.IsNullOrEmpty(_detailKey) && FindDeviceByKey(_detailKey) == null)
             {
                 _detailKey = null;
+            }
+            if (!string.IsNullOrEmpty(_slotPickerKey) && FindDeviceByKey(_slotPickerKey) == null)
+            {
+                _slotPickerKey = null;
             }
 
             if (Visible && IsHandleCreated)
@@ -379,9 +468,12 @@ namespace PeripheralBatteryTray
             if (Visible)
             {
                 double now = NowSec();
-                _openTime = now;
+                _isClosing = false;
+                _popupOpenTime = now;
+                _contentEnterTime = now;
                 _lastTickTime = now;
                 _detailKey = null;
+                _slotPickerKey = null;
                 _hoverId = null;
                 _pressId = null;
                 _hoverMap.Clear();
@@ -393,6 +485,7 @@ namespace PeripheralBatteryTray
             }
             else
             {
+                _isClosing = false;
                 _animTimer.Stop();
             }
         }
@@ -417,6 +510,19 @@ namespace PeripheralBatteryTray
             double now = NowSec();
             float dt = (float)Math.Max(0.001, Math.Min(0.05, now - _lastTickTime));
             _lastTickTime = now;
+
+            if (_isClosing)
+            {
+                if (now - _closeTime >= PopupCloseDuration)
+                {
+                    _isClosing = false;
+                    _animTimer.Stop();
+                    Hide();
+                    return;
+                }
+                RenderToLayeredWindow();
+                return;
+            }
 
             bool hoverMoving = false;
             float speed = dt / 0.14f;
@@ -458,7 +564,9 @@ namespace PeripheralBatteryTray
 
         private bool NeedsContinuousAnim(double now)
         {
-            if (now - _openTime < EnterDuration + StaggerDelay * 4 + 0.08) return true;
+            if (_isClosing) return true;
+            if (now - _popupOpenTime < PopupOpenDuration + 0.05) return true;
+            if (now - _contentEnterTime < EnterDuration + StaggerDelay * 4 + 0.08) return true;
             if (now - _refreshSpinStart < RefreshSpinDuration + 0.05) return true;
             foreach (KeyValuePair<string, DeviceAnimState> kv in _animStates)
             {
@@ -579,28 +687,45 @@ namespace PeripheralBatteryTray
             {
                 HandleClick(released);
             }
+            else if (!string.IsNullOrEmpty(_slotPickerKey))
+            {
+                _slotPickerKey = null;
+                RenderToLayeredWindow();
+            }
         }
 
         private void HandleClick(HitRegion hr)
         {
+            if (!string.IsNullOrEmpty(_slotPickerKey)
+                && hr.Kind != HitKind.SlotOption
+                && hr.Kind != HitKind.CardTrayToggle)
+            {
+                _slotPickerKey = null;
+                RenderToLayeredWindow();
+                return;
+            }
+
             switch (hr.Kind)
             {
                 case HitKind.Close:
-                    Hide();
+                    _slotPickerKey = null;
+                    HideAnimated();
                     break;
                 case HitKind.Back:
                 case HitKind.DetailRing:
                     _detailKey = null;
+                    _slotPickerKey = null;
                     _hoverId = null;
                     RenderToLayeredWindow();
                     EnsureAnimTimer();
                     break;
                 case HitKind.Tab:
+                    _slotPickerKey = null;
                     if (_activeTab != hr.Index)
                     {
                         _activeTab = hr.Index;
                         _detailKey = null;
-                        _openTime = NowSec();
+                        _contentEnterTime = NowSec();
                         _hoverId = null;
                         RenderToLayeredWindow();
                         EnsureAnimTimer();
@@ -616,16 +741,35 @@ namespace PeripheralBatteryTray
                     if (hr.Device != null)
                     {
                         _detailKey = hr.Device.Key;
+                        _slotPickerKey = null;
                         _hoverId = null;
                         RenderToLayeredWindow();
                         EnsureAnimTimer();
                     }
                     break;
                 case HitKind.CardTrayToggle:
-                case HitKind.DetailTrayToggle:
-                    if (hr.Device != null && _onToggleTrayDevice != null)
+                    if (hr.Device != null)
                     {
-                        _onToggleTrayDevice(hr.Device.Category, hr.Device.Key);
+                        if (string.Equals(_slotPickerKey, hr.Device.Key, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _slotPickerKey = null;
+                        }
+                        else
+                        {
+                            _slotPickerKey = hr.Device.Key;
+                            _slotPickerAnchor = hr.Rect;
+                        }
+                        _hoverId = null;
+                        RenderToLayeredWindow();
+                        EnsureAnimTimer();
+                    }
+                    break;
+                case HitKind.SlotOption:
+                    if (hr.Device != null && _onSetTraySlot != null)
+                    {
+                        _slotPickerKey = null;
+                        _hoverId = null;
+                        _onSetTraySlot(hr.Device.Key, (TraySlot)hr.Index);
                     }
                     break;
                 case HitKind.BtnRefresh:
@@ -646,19 +790,20 @@ namespace PeripheralBatteryTray
         // ---------- Preview Helper ----------
         public Bitmap RenderPreviewBitmap(
             IList<DeviceStatus> devices,
-            string trayKbKey,
-            string trayMouseKey,
-            string trayHeadphoneKey,
+            string trayOuterKey,
+            string trayInnerKey,
+            string trayCenterKey,
             int tabIndex,
             string detailKey,
             float dpiScale)
         {
             List<DeviceStatus> oldDevices = _devices;
-            string oldKb = _trayKbKey;
-            string oldMouse = _trayMouseKey;
-            string oldHp = _trayHeadphoneKey;
+            string oldOuter = _trayOuterKey;
+            string oldInner = _trayInnerKey;
+            string oldCenter = _trayCenterKey;
             int oldTab = _activeTab;
             string oldDetail = _detailKey;
+            string oldPicker = _slotPickerKey;
             bool oldPreview = _previewMode;
             try
             {
@@ -670,24 +815,65 @@ namespace PeripheralBatteryTray
                         if (devices[i] != null) _devices.Add(devices[i].Clone());
                     }
                 }
-                _trayKbKey = trayKbKey ?? string.Empty;
-                _trayMouseKey = trayMouseKey ?? string.Empty;
-                _trayHeadphoneKey = trayHeadphoneKey ?? string.Empty;
+                _trayOuterKey = trayOuterKey ?? string.Empty;
+                _trayInnerKey = trayInnerKey ?? string.Empty;
+                _trayCenterKey = trayCenterKey ?? string.Empty;
                 _activeTab = tabIndex;
                 _detailKey = detailKey;
+                _slotPickerKey = null;
                 _previewMode = true;
                 return PaintBitmap(dpiScale);
             }
             finally
             {
                 _devices = oldDevices;
-                _trayKbKey = oldKb;
-                _trayMouseKey = oldMouse;
-                _trayHeadphoneKey = oldHp;
+                _trayOuterKey = oldOuter;
+                _trayInnerKey = oldInner;
+                _trayCenterKey = oldCenter;
                 _activeTab = oldTab;
                 _detailKey = oldDetail;
+                _slotPickerKey = oldPicker;
                 _previewMode = oldPreview;
             }
+        }
+
+        private void ComputePopupMotion(double now, out float scaleFactor, out float offsetYLogical, out byte alphaByte)
+        {
+            if (_previewMode)
+            {
+                scaleFactor = 1.0f;
+                offsetYLogical = 0f;
+                alphaByte = 255;
+                return;
+            }
+
+            if (_isClosing)
+            {
+                float t = Clamp01((float)((now - _closeTime) / PopupCloseDuration));
+                float e = t * t * t; // easeInCubic
+                scaleFactor = 1.0f - 0.08f * e;
+                offsetYLogical = 12f * e;
+                alphaByte = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(255f * (1.0f - e))));
+                return;
+            }
+
+            float openT = Clamp01((float)((now - _popupOpenTime) / PopupOpenDuration));
+            if (openT >= 0.999f)
+            {
+                scaleFactor = 1.0f;
+                offsetYLogical = 0f;
+                alphaByte = 255;
+                return;
+            }
+
+            float easeOut = EaseOutCubic(openT);
+            // Subtle spring overshoot (s = 0.72 -> peak ~1.007x) so it pops cleanly without clipping shadow pads
+            float u = openT - 1.0f;
+            float s = 0.72f;
+            float easeBack = 1.0f + (s + 1.0f) * u * u * u + s * u * u;
+            scaleFactor = 0.90f + 0.10f * easeBack;
+            offsetYLogical = 16f * (1.0f - easeOut);
+            alphaByte = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(255f * Math.Min(1.0f, easeOut * 1.15f))));
         }
 
         // ---------- Layered Window Blit ----------
@@ -695,7 +881,13 @@ namespace PeripheralBatteryTray
         {
             if (!IsHandleCreated || IsDisposed) return;
 
-            using (Bitmap bmp = PaintBitmap(_dpiScale))
+            double now = NowSec();
+            float popupScale;
+            float offsetYLogical;
+            byte alphaByte;
+            ComputePopupMotion(now, out popupScale, out offsetYLogical, out alphaByte);
+
+            using (Bitmap bmp = PaintBitmap(_dpiScale, popupScale))
             {
                 IntPtr screenDc = GetDC(IntPtr.Zero);
                 IntPtr memDc = CreateCompatibleDC(screenDc);
@@ -706,13 +898,15 @@ namespace PeripheralBatteryTray
                     hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
                     oldBitmap = SelectObject(memDc, hBitmap);
 
+                    int dstX = _targetLeft;
+                    int dstY = _targetTop + (int)Math.Round(offsetYLogical * _dpiScale);
                     SIZE size = new SIZE(bmp.Width, bmp.Height);
                     POINT ptSrc = new POINT(0, 0);
-                    POINT ptDst = new POINT(Left, Top);
+                    POINT ptDst = new POINT(dstX, dstY);
                     BLENDFUNCTION blend = new BLENDFUNCTION();
                     blend.BlendOp = AC_SRC_OVER;
                     blend.BlendFlags = 0;
-                    blend.SourceConstantAlpha = 255;
+                    blend.SourceConstantAlpha = alphaByte;
                     blend.AlphaFormat = AC_SRC_ALPHA;
 
                     UpdateLayeredWindow(Handle, screenDc, ref ptDst, ref size, memDc, ref ptSrc, 0, ref blend, ULW_ALPHA);
@@ -742,23 +936,21 @@ namespace PeripheralBatteryTray
             return list;
         }
 
-        private bool IsTrayActive(DeviceStatus dev)
+        private TraySlot GetTraySlot(DeviceStatus dev)
         {
-            if (dev == null || string.IsNullOrEmpty(dev.Key)) return false;
-            if (dev.Category == DeviceCategory.Keyboard)
-                return string.Equals(dev.Key, _trayKbKey, StringComparison.OrdinalIgnoreCase);
-            if (dev.Category == DeviceCategory.Mouse)
-                return string.Equals(dev.Key, _trayMouseKey, StringComparison.OrdinalIgnoreCase);
-            if (dev.Category == DeviceCategory.Headphone)
-                return string.Equals(dev.Key, _trayHeadphoneKey, StringComparison.OrdinalIgnoreCase);
-            return false;
+            if (dev == null || string.IsNullOrEmpty(dev.Key)) return TraySlot.None;
+            if (string.Equals(dev.Key, _trayOuterKey, StringComparison.OrdinalIgnoreCase)) return TraySlot.Outer;
+            if (string.Equals(dev.Key, _trayInnerKey, StringComparison.OrdinalIgnoreCase)) return TraySlot.Inner;
+            if (string.Equals(dev.Key, _trayCenterKey, StringComparison.OrdinalIgnoreCase)) return TraySlot.Center;
+            return TraySlot.None;
         }
 
-        private static string GetTrayRoleShort(DeviceCategory cat)
+        private static string GetTraySlotLabel(TraySlot slot)
         {
-            if (cat == DeviceCategory.Keyboard) return "外环";
-            if (cat == DeviceCategory.Mouse) return "内环";
-            return "中点";
+            if (slot == TraySlot.Outer) return "外环";
+            if (slot == TraySlot.Inner) return "内环";
+            if (slot == TraySlot.Center) return "中点";
+            return string.Empty;
         }
 
         private static string GetCategoryLabel(DeviceCategory cat)
@@ -782,6 +974,11 @@ namespace PeripheralBatteryTray
         // ---------- Core GDI+ Renderer ----------
         private Bitmap PaintBitmap(float scale)
         {
+            return PaintBitmap(scale, 1.0f);
+        }
+
+        private Bitmap PaintBitmap(float scale, float popupScale)
+        {
             _hitRegions.Clear();
             int w = Math.Max(1, (int)Math.Ceiling(TotalLogicalW * scale));
             int h = Math.Max(1, (int)Math.Ceiling(TotalLogicalH * scale));
@@ -797,6 +994,14 @@ namespace PeripheralBatteryTray
 
                 g.ScaleTransform(scale, scale);
                 g.TranslateTransform(ShadowPadL, ShadowPadT);
+                if (Math.Abs(popupScale - 1.0f) > 0.0005f)
+                {
+                    float pivotX = IslandW * 0.72f;
+                    float pivotY = IslandH;
+                    g.TranslateTransform(pivotX, pivotY);
+                    g.ScaleTransform(popupScale, popupScale);
+                    g.TranslateTransform(-pivotX, -pivotY);
+                }
 
                 double now = _previewMode ? 10.4 : NowSec();
 
@@ -843,7 +1048,7 @@ namespace PeripheralBatteryTray
                         for (int i = 0; i < 2; i++)
                         {
                             float cx = 16f + i * 180f;
-                            float enter = _previewMode ? 1.0f : Clamp01((float)((now - _openTime - i * StaggerDelay) / EnterDuration));
+                            float enter = _previewMode ? 1.0f : Clamp01((float)((now - _contentEnterTime - i * StaggerDelay) / EnterDuration));
                             DrawTwoColumnCard(g, cx, 84f, 172f, 170f, filtered[i], enter, now);
                         }
                     }
@@ -856,7 +1061,7 @@ namespace PeripheralBatteryTray
                             int row = i / 2;
                             float cx = 16f + col * 180f;
                             float cy = 84f + row * 89f;
-                            float enter = _previewMode ? 1.0f : Clamp01((float)((now - _openTime - i * StaggerDelay) / EnterDuration));
+                            float enter = _previewMode ? 1.0f : Clamp01((float)((now - _contentEnterTime - i * StaggerDelay) / EnterDuration));
                             DrawCompactGridCard(g, cx, cy, 172f, 81f, filtered[i], enter, now);
                         }
                     }
@@ -864,6 +1069,16 @@ namespace PeripheralBatteryTray
 
                 // 5) Footer capsule buttons
                 DrawFooter(g, now);
+
+                // 6) Inline floating tray-slot picker overlay (on top of cards)
+                if (!string.IsNullOrEmpty(_slotPickerKey))
+                {
+                    DeviceStatus pickerDev = FindDeviceByKey(_slotPickerKey);
+                    if (pickerDev != null)
+                    {
+                        DrawSlotPickerOverlay(g, pickerDev);
+                    }
+                }
             }
 
             return bmp;
@@ -1106,9 +1321,10 @@ namespace PeripheralBatteryTray
             float rx = x + 60f;
             float rightEdge = x + w - 10f;
 
-            // Top-right clickable tray role pill
-            bool isTray = IsTrayActive(st);
-            string pillText = isTray ? GetTrayRoleShort(st.Category) : "+ 托盘";
+            // Top-right clickable tray slot pill (外环 / 内环 / 中点 / + 托盘)
+            TraySlot slot = GetTraySlot(st);
+            bool isTray = slot != TraySlot.None;
+            string pillText = isTray ? GetTraySlotLabel(slot) : "+ 托盘";
             float pillW = isTray ? 36f : 40f;
             float pillH = 16f;
             float pillX = rightEdge - pillW;
@@ -1204,9 +1420,9 @@ namespace PeripheralBatteryTray
             float centerX = x + w / 2f;
 
             // Connection / Ring Badge
+            TraySlot slot = GetTraySlot(st);
             string badge = !string.IsNullOrEmpty(st.ConnectionLabel) ? st.ConnectionLabel : GetCategoryLabel(st.Category);
-            if (st.Category == DeviceCategory.Keyboard) badge = "外环 · " + badge;
-            else if (st.Category == DeviceCategory.Mouse) badge = "内环 · " + badge;
+            if (slot != TraySlot.None) badge = GetTraySlotLabel(slot) + " · " + badge;
 
             using (Font badgeFont = new Font("Microsoft YaHei UI", 7.6f, FontStyle.Regular))
             using (SolidBrush badgeBrush = new SolidBrush(TextDim))
@@ -1234,10 +1450,9 @@ namespace PeripheralBatteryTray
                 DrawCenteredText(g, fitted, nameFont, nameBrush, centerX, y + 122f + rise);
             }
 
-            // Bottom Tray Toggle Pill
-            bool isTray = IsTrayActive(st);
-            string role = GetTrayRoleShort(st.Category);
-            string pillText = isTray ? ("● 托盘" + role) : ("设为托盘" + role);
+            // Bottom Tray Slot Selector Pill
+            bool isTray = slot != TraySlot.None;
+            string pillText = isTray ? ("● 托盘" + GetTraySlotLabel(slot)) : "+ 托盘位置";
             float pillW = 92f;
             float pillH = 20f;
             float pillX = centerX - pillW / 2f;
@@ -1289,14 +1504,13 @@ namespace PeripheralBatteryTray
                 AddHit("detail_ring", HitKind.DetailRing, new RectangleF(x + 12f, y + 16f, 126f, h - 32f), 0, st);
             }
 
-            float enter = _previewMode ? 1.0f : Clamp01((float)((now - _openTime) / EnterDuration));
+            float enter = _previewMode ? 1.0f : Clamp01((float)((now - _contentEnterTime) / EnterDuration));
             float ringHover = allowBack ? GetHoverT("detail_ring") : 0f;
             DeviceAnimState anim = GetAnimState(st);
             DrawBatteryRing(g, ringCx, ringCy, 44f, 6.0f, 34f, st, anim, enter, ringHover * 0.6f, now);
 
             float infoX = 152f;
             float maxW = 198f;
-            string role = GetTrayRoleShort(st.Category);
             string sub = GetCategoryLabel(st.Category) + " · " + (!string.IsNullOrEmpty(st.ConnectionLabel) ? st.ConnectionLabel : "无线");
 
             using (Font nameFont = new Font("Microsoft YaHei UI", 11.2f, FontStyle.Bold))
@@ -1333,31 +1547,94 @@ namespace PeripheralBatteryTray
                 }
             }
 
-            // Daozai Pill Toggle Switch for Tray Slot ("托盘显示 · 外环/内环/中点")
-            bool isTray = IsTrayActive(st);
-            string toggleId = "detail_tray_" + st.Key;
-            float swY = y + 143f;
-            AddHit(toggleId, HitKind.DetailTrayToggle, new RectangleF(infoX - 4f, swY - 12f, 150f, 24f), 0, st);
-            float swHover = GetHoverT(toggleId);
+            // 4-way Tray Slot Selector (外环 / 内环 / 中点 / 不显)
+            TraySlot curSlot = GetTraySlot(st);
+            DrawSlotSelectorBar(g, st, curSlot, infoX, y + 132f, 198f, 24f, "detail_slot_");
+        }
 
-            Color trackCol = isTray ? AccentCyan : Mix(TrackBg, BtnHoverBg, swHover);
-            Color thumbCol = isTray ? BgBlack : Mix(TextDim, TextWhite, swHover);
-            using (GraphicsPath tp = CreateRoundRectPath(infoX, swY - 7f, 24f, 14f, 7f))
-            using (SolidBrush tb = new SolidBrush(trackCol))
-            using (SolidBrush thb = new SolidBrush(thumbCol))
+        private void DrawSlotPickerOverlay(Graphics g, DeviceStatus st)
+        {
+            float barW = 166f;
+            float barH = 30f;
+            float bx = _slotPickerAnchor.Right - barW;
+            if (bx < 18f) bx = 18f;
+            if (bx + barW > IslandW - 18f) bx = IslandW - 18f - barW;
+
+            float by = _slotPickerAnchor.Bottom + 4f;
+            if (by + barH > 258f)
             {
-                g.FillPath(tb, tp);
-                float kx = isTray ? (infoX + 17f) : (infoX + 7f);
-                g.FillEllipse(thb, kx - 5f, swY - 5f, 10f, 10f);
+                by = _slotPickerAnchor.Top - barH - 4f;
+            }
+            if (by < 44f) by = 44f;
+
+            // Elevated shadow for floating popover
+            using (GraphicsPath sp = CreateRoundRectPath(bx - 2f, by + 2f, barW + 4f, barH + 5f, 15f))
+            using (SolidBrush sb = new SolidBrush(Color.FromArgb(145, 0, 0, 0)))
+            {
+                g.FillPath(sb, sp);
             }
 
-            string swLabel = "托盘显示 · " + role;
-            using (Font swF = new Font("Microsoft YaHei UI", 8.0f, FontStyle.Regular))
-            using (SolidBrush swB = new SolidBrush(isTray ? TextWhite : Mix(TextDim, TextGray, swHover)))
-            using (StringFormat fmt = CreateTypographicFormat())
+            DrawSlotSelectorBar(g, st, GetTraySlot(st), bx, by, barW, barH, "pop_slot_");
+        }
+
+        private void DrawSlotSelectorBar(
+            Graphics g, DeviceStatus st, TraySlot curSlot,
+            float x, float y, float w, float h, string idPrefix)
+        {
+            using (GraphicsPath trackPath = CreateRoundRectPath(x, y, w, h, h / 2f))
+            using (SolidBrush trackFill = new SolidBrush(Color.FromArgb(248, 28, 28, 33)))
+            using (Pen trackBorder = new Pen(Color.FromArgb(60, AccentCyan.R, AccentCyan.G, AccentCyan.B), 1.0f))
             {
-                SizeF ssz = g.MeasureString(swLabel, swF, 160, fmt);
-                g.DrawString(swLabel, swF, swB, new PointF(infoX + 31f, swY - ssz.Height / 2f), fmt);
+                g.FillPath(trackFill, trackPath);
+                g.DrawPath(trackBorder, trackPath);
+            }
+
+            TraySlot[] slots = new TraySlot[] { TraySlot.Outer, TraySlot.Inner, TraySlot.Center, TraySlot.None };
+            string[] labels = new string[] { "外环", "内环", "中点", "不显" };
+            float pad = 2.5f;
+            float itemW = (w - pad * 2f) / slots.Length;
+            float itemH = h - pad * 2f;
+
+            for (int i = 0; i < slots.Length; i++)
+            {
+                float ix = x + pad + i * itemW;
+                float iy = y + pad;
+                string id = idPrefix + st.Key + "_" + ((int)slots[i]).ToString();
+                AddHit(id, HitKind.SlotOption, new RectangleF(ix, y, itemW, h), (int)slots[i], st);
+
+                bool active = (curSlot == slots[i]);
+                float hover = GetHoverT(id);
+                bool pressed = string.Equals(_pressId, id, StringComparison.Ordinal);
+
+                if (active || hover > 0.01f)
+                {
+                    Color fill = active
+                        ? (slots[i] == TraySlot.None
+                            ? Color.FromArgb(95, 110, 110, 120)
+                            : Color.FromArgb(pressed ? 95 : 58, AccentCyan.R, AccentCyan.G, AccentCyan.B))
+                        : Color.FromArgb((int)(34 * hover), 255, 255, 255);
+                    using (GraphicsPath ip = CreateRoundRectPath(ix, iy, itemW, itemH, itemH / 2f))
+                    using (SolidBrush ib = new SolidBrush(fill))
+                    {
+                        g.FillPath(ib, ip);
+                        if (active && slots[i] != TraySlot.None)
+                        {
+                            using (Pen border = new Pen(Color.FromArgb(145, AccentCyan.R, AccentCyan.G, AccentCyan.B), 0.9f))
+                            {
+                                g.DrawPath(border, ip);
+                            }
+                        }
+                    }
+                }
+
+                Color textCol = active
+                    ? (slots[i] == TraySlot.None ? TextWhite : AccentCyan)
+                    : Mix(TextDim, TextWhite, hover * 0.85f);
+                using (Font f = new Font("Microsoft YaHei UI", 7.2f, active ? FontStyle.Bold : FontStyle.Regular))
+                using (SolidBrush tb = new SolidBrush(textCol))
+                {
+                    DrawCenteredText(g, labels[i], f, tb, ix + itemW / 2f, y + h / 2f);
+                }
             }
         }
 

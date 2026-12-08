@@ -15,14 +15,22 @@ if ($srcFiles.Count -eq 0) {
 }
 
 $outExe = Join-Path $root "PeripheralBatteryTray.exe"
+$iconPath = Join-Path $root "app.ico"
 Write-Host "正在编译 PeripheralBatteryTray.exe ..."
 
-& $csc /nologo /optimize+ /target:winexe /platform:x64 `
-    /out:$outExe `
-    /reference:System.dll `
-    /reference:System.Windows.Forms.dll `
-    /reference:System.Drawing.dll `
-    $srcFiles
+$cscArgs = @(
+    "/nologo", "/optimize+", "/target:winexe", "/platform:x64", "/codepage:65001",
+    "/out:$outExe",
+    "/reference:System.dll",
+    "/reference:System.Windows.Forms.dll",
+    "/reference:System.Drawing.dll"
+)
+if (Test-Path $iconPath) {
+    $cscArgs += "/win32icon:$iconPath"
+}
+$cscArgs += $srcFiles
+
+& $csc @cscArgs
 
 if ($LASTEXITCODE -ne 0) {
     throw "编译失败 (exit $LASTEXITCODE)"

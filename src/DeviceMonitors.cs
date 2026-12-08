@@ -13,6 +13,14 @@ namespace PeripheralBatteryTray
         Headphone = 2
     }
 
+    public enum TraySlot
+    {
+        None = 0,
+        Outer = 1,
+        Inner = 2,
+        Center = 3
+    }
+
     public enum DeviceIconKind
     {
         Keyboard = 0,
@@ -37,6 +45,11 @@ namespace PeripheralBatteryTray
         public string LastRawHex;
         public string StatusDetail;
         public string DevicePath;
+
+        public bool IsConnected
+        {
+            get { return Category == DeviceCategory.Headphone ? Online : DonglePresent; }
+        }
 
         public DeviceStatus Clone()
         {

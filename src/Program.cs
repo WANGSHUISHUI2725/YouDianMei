@@ -3,15 +3,24 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
+
+[assembly: AssemblyTitle("有电没")]
+[assembly: AssemblyDescription("无线外设电量托盘监控")]
+[assembly: AssemblyProduct("有电没")]
+[assembly: AssemblyCompany("YouDianMei")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
 
 namespace PeripheralBatteryTray
 {
     internal static class Program
     {
-        private const string AppName = "PeripheralBatteryTray";
+        private const string AppName = "有电没";
+        private const string LegacyAppName = "PeripheralBatteryTray";
         private const string MutexName = "Local\\PeripheralBatteryTray_IN10_GS98";
         private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string MouseCloudExe = @"D:\INPHIC 英云\INPHIC 英云.exe";
@@ -25,11 +34,12 @@ namespace PeripheralBatteryTray
 
         private static bool _lowBatteryAlert = true;
         private static int _lowThreshold = 20;
+        private static bool _showDisconnected = false;
 
-        // Each category displays at most 1 device in the tray icon ("" = hidden, "auto" = auto-pick)
-        private static string _trayKbKey = "keyboard";
-        private static string _trayMouseKey = "mouse";
-        private static string _trayHeadphoneKey = "auto";
+        // Each tray slot (outer ring / inner ring / center dot) can hold any device ("" = hidden, "auto" = auto-pick)
+        private static string _trayOuterKey = "keyboard";
+        private static string _trayInnerKey = "mouse";
+        private static string _trayCenterKey = "auto";
 
         private static InphicIn10Monitor _mouseMon;
         private static EweadnGs98Monitor _kbMon;
@@ -93,7 +103,7 @@ namespace PeripheralBatteryTray
                 _kbMon = new EweadnGs98Monitor(Log, RequestUiRefresh);
                 _btMon = new BluetoothHeadphoneMonitor(Log, RequestUiRefresh);
 
-                _popup = new StatusPopup(RefreshAll, OpenMouseHub, OpenKbDriver, ToggleTrayDevice);
+                _popup = new StatusPopup(RefreshAll, OpenMouseHub, OpenKbDriver, SetTraySlot);
 
                 _trayIcon = CreateTrayIcon();
 
@@ -224,32 +234,50 @@ namespace PeripheralBatteryTray
             return list;
         }
 
-        private static DeviceStatus ResolveTraySelection(IList<DeviceStatus> allDevices, DeviceCategory cat, string selectedKey)
+        private static List<DeviceStatus> GatherVisibleDevices()
         {
-            if (allDevices == null || string.IsNullOrEmpty(selectedKey))
+            List<DeviceStatus> all = GatherAllDevices();
+            if (_showDisconnected)
             {
-                return null;
+                return all;
             }
-
-            if (!string.Equals(selectedKey, "auto", StringComparison.OrdinalIgnoreCase))
+            List<DeviceStatus> visible = new List<DeviceStatus>(all.Count);
+            for (int i = 0; i < all.Count; i++)
             {
-                for (int i = 0; i < allDevices.Count; i++)
+                if (all[i] != null && all[i].IsConnected)
                 {
-                    DeviceStatus d = allDevices[i];
-                    if (d != null && d.Category == cat && string.Equals(d.Key, selectedKey, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return d;
-                    }
+                    visible.Add(all[i]);
                 }
             }
+            return visible;
+        }
 
-            // Auto-select best candidate in category (max 1 per category): online with battery > online > first
+        private static DeviceStatus FindDeviceByKey(IList<DeviceStatus> devices, string key)
+        {
+            if (devices == null || string.IsNullOrEmpty(key)) return null;
+            for (int i = 0; i < devices.Count; i++)
+            {
+                DeviceStatus d = devices[i];
+                if (d != null && string.Equals(d.Key, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    return d;
+                }
+            }
+            return null;
+        }
+
+        private static DeviceStatus AutoPickDevice(
+            IList<DeviceStatus> devices,
+            DeviceCategory preferredCat,
+            HashSet<string> usedKeys)
+        {
+            if (devices == null) return null;
             DeviceStatus firstOnline = null;
             DeviceStatus firstAny = null;
-            for (int i = 0; i < allDevices.Count; i++)
+            for (int i = 0; i < devices.Count; i++)
             {
-                DeviceStatus d = allDevices[i];
-                if (d == null || d.Category != cat) continue;
+                DeviceStatus d = devices[i];
+                if (d == null || d.Category != preferredCat || usedKeys.Contains(d.Key)) continue;
                 if (firstAny == null) firstAny = d;
                 if (d.Online)
                 {
@@ -260,31 +288,115 @@ namespace PeripheralBatteryTray
             return firstOnline ?? firstAny;
         }
 
-        private static void ToggleTrayDevice(DeviceCategory cat, string deviceKey)
+        private static void ResolveTraySlots(
+            IList<DeviceStatus> visibleDevices,
+            out DeviceStatus outer,
+            out DeviceStatus inner,
+            out DeviceStatus center)
+        {
+            outer = null;
+            inner = null;
+            center = null;
+            HashSet<string> usedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // Pass 1: resolve explicit key assignments across any device category
+            if (!string.IsNullOrEmpty(_trayOuterKey) && !string.Equals(_trayOuterKey, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                outer = FindDeviceByKey(visibleDevices, _trayOuterKey);
+                if (outer != null) usedKeys.Add(outer.Key);
+            }
+            if (!string.IsNullOrEmpty(_trayInnerKey) && !string.Equals(_trayInnerKey, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                DeviceStatus cand = FindDeviceByKey(visibleDevices, _trayInnerKey);
+                if (cand != null && !usedKeys.Contains(cand.Key))
+                {
+                    inner = cand;
+                    usedKeys.Add(inner.Key);
+                }
+            }
+            if (!string.IsNullOrEmpty(_trayCenterKey) && !string.Equals(_trayCenterKey, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                DeviceStatus cand = FindDeviceByKey(visibleDevices, _trayCenterKey);
+                if (cand != null && !usedKeys.Contains(cand.Key))
+                {
+                    center = cand;
+                    usedKeys.Add(center.Key);
+                }
+            }
+
+            // Pass 2: resolve "auto" slots using remaining unassigned devices
+            if (outer == null && string.Equals(_trayOuterKey, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                outer = AutoPickDevice(visibleDevices, DeviceCategory.Keyboard, usedKeys);
+                if (outer != null) usedKeys.Add(outer.Key);
+            }
+            if (inner == null && string.Equals(_trayInnerKey, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                inner = AutoPickDevice(visibleDevices, DeviceCategory.Mouse, usedKeys);
+                if (inner != null) usedKeys.Add(inner.Key);
+            }
+            if (center == null && string.Equals(_trayCenterKey, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                center = AutoPickDevice(visibleDevices, DeviceCategory.Headphone, usedKeys);
+                if (center != null) usedKeys.Add(center.Key);
+            }
+        }
+
+        private static string GetSlotKey(TraySlot slot)
+        {
+            if (slot == TraySlot.Outer) return _trayOuterKey;
+            if (slot == TraySlot.Inner) return _trayInnerKey;
+            if (slot == TraySlot.Center) return _trayCenterKey;
+            return string.Empty;
+        }
+
+        private static void AssignSlotKey(TraySlot slot, string key)
+        {
+            string val = key ?? string.Empty;
+            if (slot == TraySlot.Outer) _trayOuterKey = val;
+            else if (slot == TraySlot.Inner) _trayInnerKey = val;
+            else if (slot == TraySlot.Center) _trayCenterKey = val;
+        }
+
+        private static void SetTraySlot(string deviceKey, TraySlot targetSlot)
         {
             if (string.IsNullOrEmpty(deviceKey)) return;
-            List<DeviceStatus> all = GatherAllDevices();
+            List<DeviceStatus> visible = GatherVisibleDevices();
+            DeviceStatus outer, inner, center;
+            ResolveTraySlots(visible, out outer, out inner, out center);
 
-            if (cat == DeviceCategory.Keyboard)
+            TraySlot oldSlot = TraySlot.None;
+            if (outer != null && string.Equals(outer.Key, deviceKey, StringComparison.OrdinalIgnoreCase)) oldSlot = TraySlot.Outer;
+            else if (inner != null && string.Equals(inner.Key, deviceKey, StringComparison.OrdinalIgnoreCase)) oldSlot = TraySlot.Inner;
+            else if (center != null && string.Equals(center.Key, deviceKey, StringComparison.OrdinalIgnoreCase)) oldSlot = TraySlot.Center;
+
+            if (targetSlot == oldSlot)
             {
-                DeviceStatus cur = ResolveTraySelection(all, DeviceCategory.Keyboard, _trayKbKey);
-                _trayKbKey = (cur != null && string.Equals(cur.Key, deviceKey, StringComparison.OrdinalIgnoreCase))
-                    ? string.Empty
-                    : deviceKey;
+                return;
             }
-            else if (cat == DeviceCategory.Mouse)
+
+            if (targetSlot == TraySlot.None)
             {
-                DeviceStatus cur = ResolveTraySelection(all, DeviceCategory.Mouse, _trayMouseKey);
-                _trayMouseKey = (cur != null && string.Equals(cur.Key, deviceKey, StringComparison.OrdinalIgnoreCase))
-                    ? string.Empty
-                    : deviceKey;
+                if (oldSlot != TraySlot.None)
+                {
+                    AssignSlotKey(oldSlot, string.Empty);
+                }
             }
-            else if (cat == DeviceCategory.Headphone)
+            else
             {
-                DeviceStatus cur = ResolveTraySelection(all, DeviceCategory.Headphone, _trayHeadphoneKey);
-                _trayHeadphoneKey = (cur != null && string.Equals(cur.Key, deviceKey, StringComparison.OrdinalIgnoreCase))
-                    ? string.Empty
-                    : deviceKey;
+                DeviceStatus displaced = (targetSlot == TraySlot.Outer) ? outer
+                    : (targetSlot == TraySlot.Inner) ? inner
+                    : center;
+                string displacedKey = (displaced != null && !string.Equals(displaced.Key, deviceKey, StringComparison.OrdinalIgnoreCase))
+                    ? displaced.Key
+                    : string.Empty;
+
+                // If moving between two occupied slots, swap them cleanly instead of dropping the other device.
+                if (oldSlot != TraySlot.None)
+                {
+                    AssignSlotKey(oldSlot, displacedKey);
+                }
+                AssignSlotKey(targetSlot, deviceKey);
             }
 
             SaveConfig();
@@ -333,6 +445,10 @@ namespace PeripheralBatteryTray
             miLow.Click += delegate { ToggleLowAlert(); };
             menu.MenuItems.Add(miLow);
 
+            MenuItem miShowDisc = new MenuItem("显示未连接设备");
+            miShowDisc.Click += delegate { ToggleShowDisconnected(); };
+            menu.MenuItems.Add(miShowDisc);
+
             MenuItem miAuto = new MenuItem("开机自动启动");
             miAuto.Click += delegate { ToggleAutoStart(); };
             menu.MenuItems.Add(miAuto);
@@ -368,6 +484,7 @@ namespace PeripheralBatteryTray
             foreach (MenuItem mi in menu.MenuItems)
             {
                 if (mi.Text.StartsWith("低电量")) mi.Checked = _lowBatteryAlert;
+                else if (mi.Text.StartsWith("显示未连接")) mi.Checked = _showDisconnected;
                 else if (mi.Text.StartsWith("开机自动启动")) mi.Checked = auto;
             }
         }
@@ -396,29 +513,28 @@ namespace PeripheralBatteryTray
                 return;
             }
 
-            List<DeviceStatus> all = GatherAllDevices();
-            DeviceStatus trayKb = ResolveTraySelection(all, DeviceCategory.Keyboard, _trayKbKey);
-            DeviceStatus trayMouse = ResolveTraySelection(all, DeviceCategory.Mouse, _trayMouseKey);
-            DeviceStatus trayHp = ResolveTraySelection(all, DeviceCategory.Headphone, _trayHeadphoneKey);
+            List<DeviceStatus> visible = GatherVisibleDevices();
+            DeviceStatus trayOuter, trayInner, trayCenter;
+            ResolveTraySlots(visible, out trayOuter, out trayInner, out trayCenter);
 
-            Icon nextIcon = TrayIcons.CreateConcentricRingIcon(trayKb, trayMouse, trayHp);
+            Icon nextIcon = TrayIcons.CreateConcentricRingIcon(trayOuter, trayInner, trayCenter);
             Icon prevIcon = _currentIcon;
             _currentIcon = nextIcon;
             _trayIcon.Icon = nextIcon;
-            _trayIcon.Text = ClampTooltip(FormatCombinedTooltip(trayKb, trayMouse, trayHp));
+            _trayIcon.Text = ClampTooltip(FormatCombinedTooltip(trayOuter, trayInner, trayCenter));
             _trayIcon.Visible = true;
             if (prevIcon != null) prevIcon.Dispose();
 
             if (_popup != null && !_popup.IsDisposed)
             {
                 _popup.UpdateData(
-                    all,
-                    trayKb != null ? trayKb.Key : string.Empty,
-                    trayMouse != null ? trayMouse.Key : string.Empty,
-                    trayHp != null ? trayHp.Key : string.Empty);
+                    visible,
+                    trayOuter != null ? trayOuter.Key : string.Empty,
+                    trayInner != null ? trayInner.Key : string.Empty,
+                    trayCenter != null ? trayCenter.Key : string.Empty);
             }
 
-            CheckLowBatteryAlerts(all);
+            CheckLowBatteryAlerts(visible);
         }
 
         private static void CheckLowBatteryAlerts(IList<DeviceStatus> devices)
@@ -481,13 +597,13 @@ namespace PeripheralBatteryTray
             return st.Category == DeviceCategory.Headphone ? "已连接" : "读取中";
         }
 
-        private static string FormatCombinedTooltip(DeviceStatus kb, DeviceStatus mouse, DeviceStatus hp)
+        private static string FormatCombinedTooltip(DeviceStatus outer, DeviceStatus inner, DeviceStatus center)
         {
             List<string> lines = new List<string>();
-            if (kb != null) lines.Add("外环 键盘" + kb.ShortTag + ": " + FormatDevicePart(kb));
-            if (mouse != null) lines.Add("内环 鼠标" + mouse.ShortTag + ": " + FormatDevicePart(mouse));
-            if (hp != null) lines.Add("中点 " + hp.ShortTag + ": " + FormatDevicePart(hp));
-            if (lines.Count == 0) return "有电没: 未选择托盘设备";
+            if (outer != null) lines.Add("外环 " + outer.ShortTag + ": " + FormatDevicePart(outer));
+            if (inner != null) lines.Add("内环 " + inner.ShortTag + ": " + FormatDevicePart(inner));
+            if (center != null) lines.Add("中点 " + center.ShortTag + ": " + FormatDevicePart(center));
+            if (lines.Count == 0) return "有电没: 暂无已连接设备";
             return string.Join("\n", lines.ToArray());
         }
 
@@ -501,9 +617,14 @@ namespace PeripheralBatteryTray
         private static void TogglePopup()
         {
             if (_popup == null || _popup.IsDisposed) return;
-            if (_popup.Visible)
+            if (_popup.Visible && !_popup.IsClosing)
             {
-                _popup.Hide();
+                _popup.HideAnimated();
+            }
+            else if (_popup.WasJustDeactivated())
+            {
+                // Tray click deactivated the already-open popup just milliseconds ago; keep it closed.
+                return;
             }
             else
             {
@@ -514,19 +635,17 @@ namespace PeripheralBatteryTray
         private static void ShowPopup()
         {
             if (_popup == null || _popup.IsDisposed) return;
-            List<DeviceStatus> all = GatherAllDevices();
-            DeviceStatus trayKb = ResolveTraySelection(all, DeviceCategory.Keyboard, _trayKbKey);
-            DeviceStatus trayMouse = ResolveTraySelection(all, DeviceCategory.Mouse, _trayMouseKey);
-            DeviceStatus trayHp = ResolveTraySelection(all, DeviceCategory.Headphone, _trayHeadphoneKey);
+            List<DeviceStatus> visible = GatherVisibleDevices();
+            DeviceStatus trayOuter, trayInner, trayCenter;
+            ResolveTraySlots(visible, out trayOuter, out trayInner, out trayCenter);
 
             _popup.UpdateData(
-                all,
-                trayKb != null ? trayKb.Key : string.Empty,
-                trayMouse != null ? trayMouse.Key : string.Empty,
-                trayHp != null ? trayHp.Key : string.Empty);
+                visible,
+                trayOuter != null ? trayOuter.Key : string.Empty,
+                trayInner != null ? trayInner.Key : string.Empty,
+                trayCenter != null ? trayCenter.Key : string.Empty);
             _popup.PositionNearTray();
-            _popup.Show();
-            _popup.Activate();
+            _popup.ShowAnimated();
         }
 
         private static void RefreshAll()
@@ -542,6 +661,13 @@ namespace PeripheralBatteryTray
         {
             _lowBatteryAlert = !_lowBatteryAlert;
             SaveConfig();
+        }
+
+        private static void ToggleShowDisconnected()
+        {
+            _showDisconnected = !_showDisconnected;
+            SaveConfig();
+            UpdateAllUi();
         }
 
         private static void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
@@ -613,7 +739,7 @@ namespace PeripheralBatteryTray
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunRegPath, false))
                 {
                     if (key == null) return false;
-                    object val = key.GetValue(AppName);
+                    object val = key.GetValue(AppName) ?? key.GetValue(LegacyAppName);
                     return val != null && val.ToString().Length > 0;
                 }
             }
@@ -632,6 +758,7 @@ namespace PeripheralBatteryTray
                 {
                     if (key != null)
                     {
+                        key.DeleteValue(LegacyAppName, false);
                         if (enable)
                         {
                             key.SetValue(AppName, "\"" + Application.ExecutablePath + "\"");
@@ -671,17 +798,33 @@ namespace PeripheralBatteryTray
                             _lowThreshold = v;
                         }
                     }
+                    else if (line.StartsWith("ShowDisconnected=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _showDisconnected = line.EndsWith("1");
+                    }
+                    else if (line.StartsWith("TrayOuterKey=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _trayOuterKey = line.Substring(13).Trim();
+                    }
+                    else if (line.StartsWith("TrayInnerKey=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _trayInnerKey = line.Substring(13).Trim();
+                    }
+                    else if (line.StartsWith("TrayCenterKey=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _trayCenterKey = line.Substring(14).Trim();
+                    }
                     else if (line.StartsWith("TrayKeyboardKey=", StringComparison.OrdinalIgnoreCase))
                     {
-                        _trayKbKey = line.Substring(16).Trim();
+                        _trayOuterKey = line.Substring(16).Trim();
                     }
                     else if (line.StartsWith("TrayMouseKey=", StringComparison.OrdinalIgnoreCase))
                     {
-                        _trayMouseKey = line.Substring(13).Trim();
+                        _trayInnerKey = line.Substring(13).Trim();
                     }
                     else if (line.StartsWith("TrayHeadphoneKey=", StringComparison.OrdinalIgnoreCase))
                     {
-                        _trayHeadphoneKey = line.Substring(17).Trim();
+                        _trayCenterKey = line.Substring(17).Trim();
                     }
                 }
             }
@@ -693,13 +836,14 @@ namespace PeripheralBatteryTray
             try
             {
                 string content = string.Format(
-                    "[Settings]{0}LowBatteryAlert={1}{0}LowBatteryThreshold={2}{0}TrayKeyboardKey={3}{0}TrayMouseKey={4}{0}TrayHeadphoneKey={5}{0}",
+                    "[Settings]{0}LowBatteryAlert={1}{0}LowBatteryThreshold={2}{0}ShowDisconnected={3}{0}TrayOuterKey={4}{0}TrayInnerKey={5}{0}TrayCenterKey={6}{0}",
                     Environment.NewLine,
                     _lowBatteryAlert ? 1 : 0,
                     _lowThreshold,
-                    _trayKbKey ?? string.Empty,
-                    _trayMouseKey ?? string.Empty,
-                    _trayHeadphoneKey ?? string.Empty);
+                    _showDisconnected ? 1 : 0,
+                    _trayOuterKey ?? string.Empty,
+                    _trayInnerKey ?? string.Empty,
+                    _trayCenterKey ?? string.Empty);
                 File.WriteAllText(_configPath, content);
             }
             catch { }
